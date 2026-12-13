@@ -125,9 +125,19 @@ public interface CharacterStateExporterConfig extends Config
     @ConfigItem(
         keyName = "captureWholeCollectionLog",
         name = "Capture whole collection log",
-        description = "When you open the collection log, read every obtained item and its count at once, not just the pages you click"
+        description = "When you press Search in the collection log, save every obtained item and its count at once, not just the pages you click"
     )
     default boolean captureWholeCollectionLog()
+    {
+        return true;
+    }
+
+    @ConfigItem(
+        keyName = "exportKillCounts",
+        name = "Export kill counts",
+        description = "Write killcounts.json from the kill counts RuneLite has seen for this account (Chat Commands plugin) and from kill-count chat messages"
+    )
+    default boolean exportKillCounts()
     {
         return true;
     }
