@@ -1,3 +1,14 @@
+# OSRS Planner Sync
+
+Andrew's own build of [Character Export](https://github.com/DZWNK/character-export) by DZWNK (BSD 2-Clause, see LICENSE), made for the OSRS Planner at https://xandrewh.github.io/OSRS-Progression-App/. It runs on your own computer in RuneLite's developer mode, so it doesn't need the Plugin Hub.
+
+Differences from the Plugin Hub version:
+- Press **Search** in the in-game collection log and every obtained item and its count is saved (the same request WikiSync's sync button makes). A chat message confirms how many items were saved.
+- New collection log slots are added from the game's "New item added to your collection log" message.
+- Kill counts are saved to `killcounts.json`.
+- Bank placeholders are marked, and bank fillers are left out.
+- If the Plugin Hub's Character Export is also turned on, you get a chat warning: both write the same files.
+
 # Character Export
 
 A RuneLite plugin that writes your character's full state to local JSON files, for use by external tools.

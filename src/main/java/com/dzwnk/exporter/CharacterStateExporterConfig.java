@@ -29,7 +29,7 @@ import net.runelite.client.config.Config;
 import net.runelite.client.config.ConfigGroup;
 import net.runelite.client.config.ConfigItem;
 
-@ConfigGroup("characterStateExporter")
+@ConfigGroup("osrsPlannerSync")
 public interface CharacterStateExporterConfig extends Config
 {
     @ConfigItem(

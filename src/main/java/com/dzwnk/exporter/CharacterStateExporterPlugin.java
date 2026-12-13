@@ -74,6 +74,8 @@ import net.runelite.api.Skill;
 import net.runelite.api.StructComposition;
 import net.runelite.api.WorldType;
 import net.runelite.api.events.ChatMessage;
+import net.runelite.api.events.MenuOptionClicked;
+import net.runelite.api.gameval.InterfaceID;
 import net.runelite.api.events.CommandExecuted;
 import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.events.GameTick;
@@ -93,6 +95,7 @@ import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.game.ItemManager;
 import net.runelite.client.plugins.Plugin;
+import net.runelite.client.plugins.PluginManager;
 import net.runelite.client.plugins.PluginDescriptor;
 import net.runelite.client.ui.ClientToolbar;
 import net.runelite.client.util.Text;
@@ -100,15 +103,17 @@ import net.runelite.client.ui.NavigationButton;
 
 @Slf4j
 @PluginDescriptor(
-    name = "Character Export",
-    description = "Saves stats, quests, diaries, combat achievements, bank, inventory, equipment, and collection log as local JSON files in .runelite/character-exporter/.",
+    name = "OSRS Planner Sync",
+    description = "Andrew's build of Character Export for the OSRS Planner: saves stats, quests, diaries, combat achievements, bank, inventory, equipment, the whole collection log and kill counts to .runelite/character-exporter/.",
     tags = {"export", "data", "bank", "quests", "stats", "seed", "inventory", "equipment", "diary", "combat", "collection", "log"}
 )
 public class CharacterStateExporterPlugin extends Plugin
 {
     private static final int BANK_FILLER_ID = 20594;
 
-    private static final String PLUGIN_VERSION = "0.6.0";
+    private static final String PLUGIN_VERSION = "0.6.0-planner.1";
+    // Lets the planner tell these files apart from the Plugin Hub version's
+    private static final String EXPORTER_ID = "osrs-planner-sync";
     private static final Path RUNELITE_DIR = RuneLite.RUNELITE_DIR.toPath().toAbsolutePath().normalize();
     private static final Path BASE_OUTPUT_DIR = RUNELITE_DIR.resolve("character-exporter").normalize();
     // Initialised in startUp() from the injected Gson to satisfy plugin-hub rules.
@@ -383,6 +388,12 @@ public class CharacterStateExporterPlugin extends Plugin
     @Inject
     private ConfigManager configManager;
 
+    @Inject
+    private PluginManager pluginManager;
+
+    private boolean hubCopyWarned = false;
+    private boolean collectionSearchReported = true;
+
     private final Map<String, AtomicLong> lastExportAt = new ConcurrentHashMap<>();
     private final Map<String, String> lastStablePayloadByFile = new ConcurrentHashMap<>();
     private final Map<String, Map<String, Object>> datasetStatus = new ConcurrentHashMap<>();
@@ -404,6 +415,7 @@ public class CharacterStateExporterPlugin extends Plugin
     // Whole-log capture. When the collection log's search is used, the game sends every obtained item
     // through script 4100 (item id, quantity). Technique from WikiSync (BSD 2-Clause), as used by RuneProfile.
     private static final int COLLECTION_DELAYED_TRANSMIT_SCRIPT = 4100;
+    private static final int COLLECTION_LOG_SEARCH_RELOAD_SCRIPT = 2240;
     private static final int COLLECTION_LOG_SETUP_SCRIPT = 7797;
     private final Map<Integer, Integer> obtainedItemsCapture = new ConcurrentHashMap<>();
     private final Map<Integer, Integer> obtainedItems = new ConcurrentHashMap<>();
@@ -545,6 +557,7 @@ public class CharacterStateExporterPlugin extends Plugin
                 exportDiarySnapshot("game_state_changed");
                 exportCombatAchievementSnapshot("game_state_changed");
                 exportKillCounts("game_state_changed");
+                warnIfHubCopyRunning();
             });
         }
         else if (gameState == GameState.LOGIN_SCREEN)
@@ -592,8 +605,16 @@ public class CharacterStateExporterPlugin extends Plugin
                 {
                     obtainedItemsCapture.forEach((id, q) -> obtainedItems.merge(id, q, Math::max));
                 }
+                int saved = whole ? obtainedItems.size() : obtainedItemsCapture.size();
                 obtainedItemsCapture.clear();
                 writeCollectionLogSnapshot(whole ? "collection_log_full_capture" : "collection_log_partial_capture");
+                if (!collectionSearchReported)
+                {
+                    collectionSearchReported = true;
+                    client.addChatMessage(ChatMessageType.GAMEMESSAGE, "", whole
+                        ? "OSRS Planner Sync: saved your whole collection log (" + saved + " items). Sync the planner to see it."
+                        : "OSRS Planner Sync: only " + saved + " items came through. Close the log, open it again and press Search once more.", null);
+                }
             }
         }
 
@@ -695,6 +716,27 @@ public class CharacterStateExporterPlugin extends Plugin
     }
 
     @Subscribe
+    public void onMenuOptionClicked(MenuOptionClicked event)
+    {
+        if (!config.exportCollectionLog() || !config.captureWholeCollectionLog())
+        {
+            return;
+        }
+        if (event.getParam1() != InterfaceID.Collection.SEARCH_TOGGLE || event.getMenuOption() == null || !event.getMenuOption().contains("Search"))
+        {
+            return;
+        }
+        if (client.getVarbitValue(VarbitID.COLLECTION_POH_HOST_BOOK_OPEN) == 1)
+        {
+            return;
+        }
+        obtainedItemsCapture.clear();
+        collectionSearchReported = false;
+        // after the game has handled your click, reload the log so it sends every obtained item
+        clientThread.invokeLater(() -> client.runScript(COLLECTION_LOG_SEARCH_RELOAD_SCRIPT));
+    }
+
+    @Subscribe
     public void onChatMessage(ChatMessage event)
     {
         ChatMessageType type = event.getType();
@@ -727,6 +769,29 @@ public class CharacterStateExporterPlugin extends Plugin
             newLogItems.put(item.group(1).trim(), OffsetDateTime.now().toString());
             collectionLogDirty = true;
             writeCollectionLogSnapshot("new_log_item");
+        }
+    }
+
+    private void warnIfHubCopyRunning()
+    {
+        if (hubCopyWarned)
+        {
+            return;
+        }
+        for (Plugin other : pluginManager.getPlugins())
+        {
+            if (other == this || !pluginManager.isPluginEnabled(other))
+            {
+                continue;
+            }
+            PluginDescriptor d = other.getClass().getAnnotation(PluginDescriptor.class);
+            if (d != null && "Character Export".equals(d.name()))
+            {
+                hubCopyWarned = true;
+                client.addChatMessage(ChatMessageType.GAMEMESSAGE, "",
+                    "OSRS Planner Sync: turn off <col=ff981f>Character Export</col> in the plugin list. Both write the same files, and it overwrites the full collection log.", null);
+                return;
+            }
         }
     }
 
@@ -805,7 +870,7 @@ public class CharacterStateExporterPlugin extends Plugin
             {
                 collectionSearchHintShown = true;
                 client.addChatMessage(ChatMessageType.GAMEMESSAGE, "",
-                    "Character Export: click <col=ff981f>Search</col> at the top of the collection log to save every item and its count at once.", null);
+                    "OSRS Planner Sync: click <col=ff981f>Search</col> at the top of the collection log to save every item and its count at once.", null);
             }
         }
         for (int id : COLLECTION_LOG_SCRIPT_IDS)
@@ -2629,6 +2694,7 @@ public class CharacterStateExporterPlugin extends Plugin
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("exported_at", OffsetDateTime.now().toString());
         payload.put("plugin_version", PLUGIN_VERSION);
+        payload.put("exporter", EXPORTER_ID);
         payload.put("session_id", sessionId);
         payload.put("reason", reason);
         return payload;
