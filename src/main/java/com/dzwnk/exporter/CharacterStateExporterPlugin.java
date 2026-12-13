@@ -49,7 +49,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -58,6 +61,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import javax.imageio.ImageIO;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
+import net.runelite.api.ChatMessageType;
 import net.runelite.api.Client;
 import net.runelite.api.GameState;
 import net.runelite.api.Item;
@@ -69,14 +73,13 @@ import net.runelite.api.QuestState;
 import net.runelite.api.Skill;
 import net.runelite.api.StructComposition;
 import net.runelite.api.WorldType;
+import net.runelite.api.events.ChatMessage;
 import net.runelite.api.events.CommandExecuted;
 import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.events.GameTick;
 import net.runelite.api.events.ItemContainerChanged;
 import net.runelite.api.events.ScriptPostFired;
 import net.runelite.api.events.ScriptPreFired;
-import net.runelite.api.MenuAction;
-import net.runelite.api.gameval.InterfaceID;
 import net.runelite.api.gameval.VarPlayerID;
 import net.runelite.api.gameval.VarbitID;
 import net.runelite.api.events.StatChanged;
@@ -92,6 +95,7 @@ import net.runelite.client.game.ItemManager;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
 import net.runelite.client.ui.ClientToolbar;
+import net.runelite.client.util.Text;
 import net.runelite.client.ui.NavigationButton;
 
 @Slf4j
@@ -113,6 +117,7 @@ public class CharacterStateExporterPlugin extends Plugin
     private static final String DIARIES_FILE = "diaries.json";
     private static final String COMBAT_ACHIEVEMENTS_FILE = "combat_achievements.json";
     private static final String COLLECTION_LOG_FILE = "collection_log.json";
+    private static final String KILL_COUNTS_FILE = "killcounts.json";
     private static final String STATUS_FILE = "status.json";
     private static final String RECENT_EVENTS_FILE = "recent_events.json";
     private static final String EXPORTER_LOG_FILE = "exporter.log";
@@ -373,6 +378,9 @@ public class CharacterStateExporterPlugin extends Plugin
     @Inject
     private Gson gson;
 
+    @Inject
+    private ConfigManager configManager;
+
     private final Map<String, AtomicLong> lastExportAt = new ConcurrentHashMap<>();
     private final Map<String, String> lastStablePayloadByFile = new ConcurrentHashMap<>();
     private final Map<String, Map<String, Object>> datasetStatus = new ConcurrentHashMap<>();
@@ -395,12 +403,20 @@ public class CharacterStateExporterPlugin extends Plugin
     // through script 4100 (item id, quantity). Technique from WikiSync (BSD 2-Clause), as used by RuneProfile.
     private static final int COLLECTION_DELAYED_TRANSMIT_SCRIPT = 4100;
     private static final int COLLECTION_LOG_SETUP_SCRIPT = 7797;
-    private static final int COLLECTION_LOG_INIT_SCRIPT = 2240;
     private final Map<Integer, Integer> obtainedItemsCapture = new ConcurrentHashMap<>();
     private final Map<Integer, Integer> obtainedItems = new ConcurrentHashMap<>();
     private String obtainedItemsCapturedAt = null;
     private int collectionCaptureTick = -1;
-    private boolean collectionAutoSearching = false;
+    private boolean collectionSearchHintShown = false;
+    // Set when something new should reach collection_log.json; cleared once it is written
+    private volatile boolean collectionLogDirty = false;
+    // Items the game announced as new log slots since the last full capture: item name -> time
+    private final Map<String, String> newLogItems = new ConcurrentHashMap<>();
+    // Kill counts seen in chat this session (lower-case boss name -> count)
+    private final Map<String, Integer> liveKillCounts = new ConcurrentHashMap<>();
+    private static final Pattern NEW_LOG_ITEM_PATTERN = Pattern.compile("New item added to your collection log: (.+)");
+    // Same wording RuneLite's Chat Commands plugin reads
+    private static final Pattern KILL_COUNT_PATTERN = Pattern.compile("Your (?<pre>completion count for |subdued |completed )?(?:<col=[0-9a-f]{6}>)?(?<boss>.+?)(?:</col>)? (?<post>(?:(?:kill|harvest|lap|completion|success|Total Ticket) )?(?:count )?)is: ?(?:<col=[0-9a-f]{6}>|@.+?@)(?<kc>[0-9,]+)</col>");
 
     private volatile ExecutorService writer;
     private volatile boolean pendingInitialCharacterExport;
@@ -526,6 +542,7 @@ public class CharacterStateExporterPlugin extends Plugin
                 exportQuestSnapshot("game_state_changed");
                 exportDiarySnapshot("game_state_changed");
                 exportCombatAchievementSnapshot("game_state_changed");
+                exportKillCounts("game_state_changed");
             });
         }
         else if (gameState == GameState.LOGIN_SCREEN)
@@ -539,7 +556,9 @@ public class CharacterStateExporterPlugin extends Plugin
             obtainedItemsCapture.clear();
             obtainedItemsCapturedAt = null;
             collectionCaptureTick = -1;
-            collectionAutoSearching = false;
+            collectionSearchHintShown = false;
+            newLogItems.clear();
+            liveKillCounts.clear();
             panel.clearAccount();
             lastStablePayloadByFile.clear();
         }
@@ -556,15 +575,30 @@ public class CharacterStateExporterPlugin extends Plugin
         if (collectionCaptureTick != -1 && collectionCaptureTick + 2 < client.getTickCount())
         {
             collectionCaptureTick = -1;
-            collectionAutoSearching = false;
             if (!obtainedItemsCapture.isEmpty())
             {
-                obtainedItems.clear();
-                obtainedItems.putAll(obtainedItemsCapture);
+                int unique = client.getVarpValue(VarPlayerID.COLLECTION_COUNT);
+                boolean whole = unique <= 0 || obtainedItemsCapture.size() >= unique * 0.9;
+                if (whole)
+                {
+                    obtainedItems.clear();
+                    obtainedItems.putAll(obtainedItemsCapture);
+                    obtainedItemsCapturedAt = OffsetDateTime.now().toString();
+                    newLogItems.clear();
+                }
+                else
+                {
+                    obtainedItemsCapture.forEach((id, q) -> obtainedItems.merge(id, q, Math::max));
+                }
                 obtainedItemsCapture.clear();
-                obtainedItemsCapturedAt = OffsetDateTime.now().toString();
-                writeCollectionLogSnapshot("collection_log_full_capture");
+                writeCollectionLogSnapshot(whole ? "collection_log_full_capture" : "collection_log_partial_capture");
             }
+        }
+
+        if (collectionLogDirty && client.getGameState() == GameState.LOGGED_IN)
+        {
+            // a write that was throttled earlier (for example a new log slot right after another save)
+            writeCollectionLogSnapshot("pending_update");
         }
 
         if (currentAccountName == null)
@@ -659,6 +693,79 @@ public class CharacterStateExporterPlugin extends Plugin
     }
 
     @Subscribe
+    public void onChatMessage(ChatMessage event)
+    {
+        ChatMessageType type = event.getType();
+        if (type != ChatMessageType.GAMEMESSAGE && type != ChatMessageType.SPAM)
+        {
+            return;
+        }
+        String raw = event.getMessage();
+        Matcher kc = KILL_COUNT_PATTERN.matcher(raw);
+        if (kc.find() && config.exportKillCounts())
+        {
+            String boss = Text.removeTags(kc.group("boss")).trim();
+            if ("Barrows chest".equalsIgnoreCase(boss))
+            {
+                boss = "Barrows Chests";
+            }
+            try
+            {
+                liveKillCounts.put(boss.toLowerCase(), Integer.parseInt(kc.group("kc").replace(",", "")));
+                exportKillCounts("kill_count_message");
+            }
+            catch (NumberFormatException ignored)
+            {
+            }
+            return;
+        }
+        Matcher item = NEW_LOG_ITEM_PATTERN.matcher(Text.removeTags(raw));
+        if (item.matches() && config.exportCollectionLog())
+        {
+            newLogItems.put(item.group(1).trim(), OffsetDateTime.now().toString());
+            collectionLogDirty = true;
+            writeCollectionLogSnapshot("new_log_item");
+        }
+    }
+
+    private void exportKillCounts(String reason)
+    {
+        if (!config.exportKillCounts() || client.getGameState() != GameState.LOGGED_IN)
+        {
+            return;
+        }
+        Map<String, Integer> counts = new TreeMap<>();
+        // RuneLite's Chat Commands plugin keeps every kill count it has seen for this account
+        String profile = configManager.getRSProfileKey();
+        if (profile != null)
+        {
+            for (String key : configManager.getRSProfileConfigurationKeys("killcount", profile, ""))
+            {
+                try
+                {
+                    Integer value = configManager.getRSProfileConfiguration("killcount", key, int.class);
+                    if (value != null && value > 0)
+                    {
+                        counts.put(key, value);
+                    }
+                }
+                catch (RuntimeException ignored)
+                {
+                }
+            }
+        }
+        liveKillCounts.forEach((k, v) -> counts.merge(k, v, Math::max));
+        if (counts.isEmpty())
+        {
+            return;
+        }
+        Map<String, Object> payload = basePayload(reason);
+        payload.put("source", "RuneLite's saved kill counts (Chat Commands plugin) and kill-count chat messages");
+        payload.put("kill_counts", counts);
+        writeJson("kill_counts", KILL_COUNTS_FILE, payload);
+    }
+
+    @Subscribe
     public void onScriptPreFired(ScriptPreFired event)
     {
         if (event.getScriptId() != COLLECTION_DELAYED_TRANSMIT_SCRIPT || !config.exportCollectionLog())
@@ -691,17 +798,13 @@ public class CharacterStateExporterPlugin extends Plugin
         int scriptId = event.getScriptId();
         if (scriptId == COLLECTION_LOG_SETUP_SCRIPT && config.exportCollectionLog() && config.captureWholeCollectionLog())
         {
-            if (client.getVarbitValue(VarbitID.COLLECTION_POH_HOST_BOOK_OPEN) == 1 || collectionAutoSearching)
+            // The game only sends the whole log when the player presses Search, so say so once per session.
+            if (client.getVarbitValue(VarbitID.COLLECTION_POH_HOST_BOOK_OPEN) != 1 && !collectionSearchHintShown)
             {
-                return;
+                collectionSearchHintShown = true;
+                client.addChatMessage(ChatMessageType.GAMEMESSAGE, "",
+                    "Character Export: click <col=ff981f>Search</col> at the top of the collection log to save every item and its count at once.", null);
             }
-            // Ask the game for the whole log (the same as pressing Search), then put the view back.
-            collectionAutoSearching = true;
-            obtainedItemsCapture.clear();
-            collectionCaptureTick = client.getTickCount();
-            client.menuAction(-1, InterfaceID.Collection.SEARCH_TOGGLE, MenuAction.CC_OP, 1, -1, "Search", null);
-            client.runScript(COLLECTION_LOG_INIT_SCRIPT);
-            return;
         }
         for (int id : COLLECTION_LOG_SCRIPT_IDS)
         {
@@ -1851,10 +1954,15 @@ public class CharacterStateExporterPlugin extends Plugin
             payload.put("obtained_items", obtained);
             payload.put("obtained_items_captured_at", obtainedItemsCapturedAt);
         }
-        payload.put("note", "Open each collection log page in-game to capture it. Data accumulates across sessions.");
+        if (!newLogItems.isEmpty())
+        {
+            payload.put("new_items", new TreeMap<>(newLogItems));
+        }
+        payload.put("note", "Press Search in the in-game collection log to save every item at once; pages you click are saved as well. New log slots are added from the game's chat message.");
         payload.put("tabs", tabs);
 
         debug("collection_log", "Writing collection log snapshot reason={} entries={}", reason, collectionLogCache.size());
+        collectionLogDirty = false;
         writeJson("collection_log", COLLECTION_LOG_FILE, payload);
     }
 
@@ -1898,6 +2006,14 @@ public class CharacterStateExporterPlugin extends Plugin
                 }
                 Object at = saved.get("obtained_items_captured_at");
                 obtainedItemsCapturedAt = at != null ? String.valueOf(at) : null;
+            }
+            Object newObj = saved.get("new_items");
+            if (newObj instanceof Map)
+            {
+                for (Map.Entry<?, ?> e : ((Map<?, ?>) newObj).entrySet())
+                {
+                    newLogItems.putIfAbsent(String.valueOf(e.getKey()), String.valueOf(e.getValue()));
+                }
             }
 
             Object tabsObj = saved.get("tabs");
