@@ -74,6 +74,8 @@ import net.runelite.api.Skill;
 import net.runelite.api.StructComposition;
 import net.runelite.api.WorldType;
 import net.runelite.api.events.ChatMessage;
+import net.runelite.api.events.MenuOptionClicked;
+import net.runelite.api.gameval.InterfaceID;
 import net.runelite.api.events.CommandExecuted;
 import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.events.GameTick;
@@ -381,6 +383,8 @@ public class CharacterStateExporterPlugin extends Plugin
     @Inject
     private ConfigManager configManager;
 
+    private boolean collectionSearchReported = true;
+
     private final Map<String, AtomicLong> lastExportAt = new ConcurrentHashMap<>();
     private final Map<String, String> lastStablePayloadByFile = new ConcurrentHashMap<>();
     private final Map<String, Map<String, Object>> datasetStatus = new ConcurrentHashMap<>();
@@ -402,6 +406,7 @@ public class CharacterStateExporterPlugin extends Plugin
     // Whole-log capture. When the collection log's search is used, the game sends every obtained item
     // through script 4100 (item id, quantity). Technique from WikiSync (BSD 2-Clause), as used by RuneProfile.
     private static final int COLLECTION_DELAYED_TRANSMIT_SCRIPT = 4100;
+    private static final int COLLECTION_LOG_SEARCH_RELOAD_SCRIPT = 2240;
     private static final int COLLECTION_LOG_SETUP_SCRIPT = 7797;
     private final Map<Integer, Integer> obtainedItemsCapture = new ConcurrentHashMap<>();
     private final Map<Integer, Integer> obtainedItems = new ConcurrentHashMap<>();
@@ -590,8 +595,16 @@ public class CharacterStateExporterPlugin extends Plugin
                 {
                     obtainedItemsCapture.forEach((id, q) -> obtainedItems.merge(id, q, Math::max));
                 }
+                int saved = whole ? obtainedItems.size() : obtainedItemsCapture.size();
                 obtainedItemsCapture.clear();
                 writeCollectionLogSnapshot(whole ? "collection_log_full_capture" : "collection_log_partial_capture");
+                if (!collectionSearchReported)
+                {
+                    collectionSearchReported = true;
+                    client.addChatMessage(ChatMessageType.GAMEMESSAGE, "", whole
+                        ? "Character Export: saved your whole collection log (" + saved + " items)."
+                        : "Character Export: only " + saved + " items came through. Close the log, open it again and press Search once more.", null);
+                }
             }
         }
 
@@ -690,6 +703,28 @@ public class CharacterStateExporterPlugin extends Plugin
             // Fires when the collection log interface first opens; scrape whatever entry is visible
             clientThread.invokeLater(this::scrapeCollectionLogPage);
         }
+    }
+
+    @Subscribe
+    public void onMenuOptionClicked(MenuOptionClicked event)
+    {
+        if (!config.exportCollectionLog() || !config.captureWholeCollectionLog())
+        {
+            return;
+        }
+        if (event.getParam1() != InterfaceID.Collection.SEARCH_TOGGLE || event.getMenuOption() == null || !event.getMenuOption().contains("Search"))
+        {
+            return;
+        }
+        if (client.getVarbitValue(VarbitID.COLLECTION_POH_HOST_BOOK_OPEN) == 1)
+        {
+            return;
+        }
+        obtainedItemsCapture.clear();
+        collectionSearchReported = false;
+        // After the game has handled the player's click, reload the log so it sends every obtained item
+        // (the same request WikiSync's sync button makes, only ever on the player's own click).
+        clientThread.invokeLater(() -> client.runScript(COLLECTION_LOG_SEARCH_RELOAD_SCRIPT));
     }
 
     @Subscribe
