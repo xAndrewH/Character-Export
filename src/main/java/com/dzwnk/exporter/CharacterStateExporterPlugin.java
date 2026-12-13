@@ -464,7 +464,7 @@ public class CharacterStateExporterPlugin extends Plugin
 
         panel = new CharacterStateExporterPanel(this::manualExportAll);
         navButton = NavigationButton.builder()
-            .tooltip("Character Export")
+            .tooltip("OSRS Planner Sync")
             .icon(createSidebarIcon())
             .priority(10)
             .panel(panel)
