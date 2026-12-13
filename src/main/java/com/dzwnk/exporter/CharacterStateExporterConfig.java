@@ -123,6 +123,16 @@ public interface CharacterStateExporterConfig extends Config
     }
 
     @ConfigItem(
+        keyName = "captureWholeCollectionLog",
+        name = "Capture whole collection log",
+        description = "When you open the collection log, read every obtained item and its count at once, not just the pages you click"
+    )
+    default boolean captureWholeCollectionLog()
+    {
+        return true;
+    }
+
+    @ConfigItem(
         keyName = "debugLogging",
         name = "Debug logging",
         description = "Write detailed export trigger and result logs to exporter.log, status.json, and recent_events.json in the output folder. Takes effect immediately — no restart needed."

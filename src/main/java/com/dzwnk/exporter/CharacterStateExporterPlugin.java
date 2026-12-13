@@ -74,6 +74,11 @@ import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.events.GameTick;
 import net.runelite.api.events.ItemContainerChanged;
 import net.runelite.api.events.ScriptPostFired;
+import net.runelite.api.events.ScriptPreFired;
+import net.runelite.api.MenuAction;
+import net.runelite.api.gameval.InterfaceID;
+import net.runelite.api.gameval.VarPlayerID;
+import net.runelite.api.gameval.VarbitID;
 import net.runelite.api.events.StatChanged;
 import net.runelite.api.events.VarbitChanged;
 import net.runelite.api.events.WidgetLoaded;
@@ -388,6 +393,17 @@ public class CharacterStateExporterPlugin extends Plugin
     // Collection log accumulated data: entry name → {tab, items, counts, last_scraped}
     private final Map<String, Map<String, Object>> collectionLogCache = new ConcurrentHashMap<>();
 
+    // Whole-log capture. When the collection log's search is used, the game sends every obtained item
+    // through script 4100 (item id, quantity). Technique from WikiSync (BSD 2-Clause), as used by RuneProfile.
+    private static final int COLLECTION_DELAYED_TRANSMIT_SCRIPT = 4100;
+    private static final int COLLECTION_LOG_SETUP_SCRIPT = 7797;
+    private static final int COLLECTION_LOG_INIT_SCRIPT = 2240;
+    private final Map<Integer, Integer> obtainedItemsCapture = new ConcurrentHashMap<>();
+    private final Map<Integer, Integer> obtainedItems = new ConcurrentHashMap<>();
+    private String obtainedItemsCapturedAt = null;
+    private int collectionCaptureTick = -1;
+    private boolean collectionAutoSearching = false;
+
     private volatile ExecutorService writer;
     private volatile boolean pendingInitialCharacterExport;
     private volatile boolean writesEnabled;
@@ -521,6 +537,11 @@ public class CharacterStateExporterPlugin extends Plugin
             combatTaskCache.clear();
             diaryWidgetCache.clear();
             collectionLogCache.clear();
+            obtainedItems.clear();
+            obtainedItemsCapture.clear();
+            obtainedItemsCapturedAt = null;
+            collectionCaptureTick = -1;
+            collectionAutoSearching = false;
             panel.clearAccount();
             lastStablePayloadByFile.clear();
         }
@@ -533,6 +554,20 @@ public class CharacterStateExporterPlugin extends Plugin
     public void onGameTick(GameTick event)
     {
         updateReadinessSnapshot();
+
+        if (collectionCaptureTick != -1 && collectionCaptureTick + 2 < client.getTickCount())
+        {
+            collectionCaptureTick = -1;
+            collectionAutoSearching = false;
+            if (!obtainedItemsCapture.isEmpty())
+            {
+                obtainedItems.clear();
+                obtainedItems.putAll(obtainedItemsCapture);
+                obtainedItemsCapture.clear();
+                obtainedItemsCapturedAt = OffsetDateTime.now().toString();
+                writeCollectionLogSnapshot("collection_log_full_capture");
+            }
+        }
 
         if (currentAccountName == null)
         {
@@ -626,9 +661,50 @@ public class CharacterStateExporterPlugin extends Plugin
     }
 
     @Subscribe
+    public void onScriptPreFired(ScriptPreFired event)
+    {
+        if (event.getScriptId() != COLLECTION_DELAYED_TRANSMIT_SCRIPT || !config.exportCollectionLog())
+        {
+            return;
+        }
+        // Never record another player's log viewed through a house adventure log
+        if (client.getVarbitValue(VarbitID.COLLECTION_POH_HOST_BOOK_OPEN) == 1)
+        {
+            obtainedItemsCapture.clear();
+            return;
+        }
+        Object[] args = event.getScriptEvent().getArguments();
+        if (args == null || args.length < 3 || !(args[1] instanceof Integer) || !(args[2] instanceof Integer))
+        {
+            return;
+        }
+        int itemId = (Integer) args[1];
+        int quantity = (Integer) args[2];
+        if (itemId > 0 && quantity > 0)
+        {
+            obtainedItemsCapture.put(itemId, quantity);
+        }
+        collectionCaptureTick = client.getTickCount();
+    }
+
+    @Subscribe
     public void onScriptPostFired(ScriptPostFired event)
     {
         int scriptId = event.getScriptId();
+        if (scriptId == COLLECTION_LOG_SETUP_SCRIPT && config.exportCollectionLog() && config.captureWholeCollectionLog())
+        {
+            if (client.getVarbitValue(VarbitID.COLLECTION_POH_HOST_BOOK_OPEN) == 1 || collectionAutoSearching)
+            {
+                return;
+            }
+            // Ask the game for the whole log (the same as pressing Search), then put the view back.
+            collectionAutoSearching = true;
+            obtainedItemsCapture.clear();
+            collectionCaptureTick = client.getTickCount();
+            client.menuAction(-1, InterfaceID.Collection.SEARCH_TOGGLE, MenuAction.CC_OP, 1, -1, "Search", null);
+            client.runScript(COLLECTION_LOG_INIT_SCRIPT);
+            return;
+        }
         for (int id : COLLECTION_LOG_SCRIPT_IDS)
         {
             if (scriptId == id)
@@ -1510,6 +1586,10 @@ public class CharacterStateExporterPlugin extends Plugin
         {
             return;
         }
+        if (client.getVarbitValue(VarbitID.COLLECTION_POH_HOST_BOOK_OPEN) == 1)
+        {
+            return;
+        }
 
         // Resolve the entry title from the first candidate child that yields non-empty text.
         // We try the widget's own text first, then its static children, then its dynamic children.
@@ -1641,11 +1721,41 @@ public class CharacterStateExporterPlugin extends Plugin
             "obtained", obtainedCount, "total", items.size(), "items_child", foundItemsChild
         ));
 
+        // Header lines after the title and "Obtained: x/y" hold kill counts, e.g. "Vorkath kills: 146"
+        List<Map<String, Object>> killCounts = new ArrayList<>();
+        Widget header = client.getWidget(COLLECTION_LOG_INTERFACE_ID, foundTitleChild);
+        Widget[] headerLines = header != null ? header.getDynamicChildren() : null;
+        if (headerLines != null)
+        {
+            for (int i = 2; i < headerLines.length; i++)
+            {
+                String line = stripWidgetTags(headerLines[i].getText()).trim();
+                int colon = line.lastIndexOf(": ");
+                if (colon <= 0)
+                {
+                    continue;
+                }
+                String digits = line.substring(colon + 2).replace(",", "").trim();
+                if (!digits.matches("\\d+"))
+                {
+                    continue;
+                }
+                Map<String, Object> kc = new LinkedHashMap<>();
+                kc.put("name", line.substring(0, colon).trim());
+                kc.put("count", Long.parseLong(digits));
+                killCounts.add(kc);
+            }
+        }
+
         Map<String, Object> entry = new LinkedHashMap<>();
         entry.put("tab", tabName);
         entry.put("obtained_count", obtainedCount);
         entry.put("total_items", items.size());
         entry.put("items", items);
+        if (!killCounts.isEmpty())
+        {
+            entry.put("kill_counts", killCounts);
+        }
         entry.put("last_scraped", OffsetDateTime.now().toString());
         collectionLogCache.put(entryName, entry);
 
@@ -1669,6 +1779,7 @@ public class CharacterStateExporterPlugin extends Plugin
             row.put("id", canonicalId);
             row.put("name", safeItemName(canonicalId));
             row.put("obtained", obtained);
+            row.put("quantity", obtained ? Math.max(1, w.getItemQuantity()) : 0);
             items.add(row);
         }
         return items;
@@ -1687,7 +1798,7 @@ public class CharacterStateExporterPlugin extends Plugin
             return;
         }
 
-        if (collectionLogCache.isEmpty())
+        if (collectionLogCache.isEmpty() && obtainedItems.isEmpty())
         {
             // Nothing scraped yet — don't write an empty file or consume the throttle slot
             if (manualPanelRequest)
@@ -1727,6 +1838,21 @@ public class CharacterStateExporterPlugin extends Plugin
 
         Map<String, Object> payload = basePayload(reason);
         payload.put("entries_scraped", collectionLogCache.size());
+        int uniqueObtained = client.getVarpValue(VarPlayerID.COLLECTION_COUNT);
+        int uniqueTotal = client.getVarpValue(VarPlayerID.COLLECTION_COUNT_MAX);
+        if (uniqueTotal > 0)
+        {
+            payload.put("unique_obtained", uniqueObtained);
+            payload.put("unique_total", uniqueTotal);
+        }
+        if (!obtainedItems.isEmpty())
+        {
+            Map<String, Object> obtained = new LinkedHashMap<>();
+            obtainedItems.entrySet().stream().sorted(Map.Entry.comparingByKey())
+                .forEach(e -> obtained.put(String.valueOf(e.getKey()), e.getValue()));
+            payload.put("obtained_items", obtained);
+            payload.put("obtained_items_captured_at", obtainedItemsCapturedAt);
+        }
         payload.put("note", "Open each collection log page in-game to capture it. Data accumulates across sessions.");
         payload.put("tabs", tabs);
 
@@ -1756,6 +1882,24 @@ public class CharacterStateExporterPlugin extends Plugin
             if (saved == null)
             {
                 return;
+            }
+
+            Object obtainedObj = saved.get("obtained_items");
+            if (obtainedObj instanceof Map)
+            {
+                obtainedItems.clear();
+                for (Map.Entry<?, ?> e : ((Map<?, ?>) obtainedObj).entrySet())
+                {
+                    try
+                    {
+                        obtainedItems.put(Integer.parseInt(String.valueOf(e.getKey())), ((Number) e.getValue()).intValue());
+                    }
+                    catch (RuntimeException ignored)
+                    {
+                    }
+                }
+                Object at = saved.get("obtained_items_captured_at");
+                obtainedItemsCapturedAt = at != null ? String.valueOf(at) : null;
             }
 
             Object tabsObj = saved.get("tabs");
