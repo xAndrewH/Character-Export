@@ -10,7 +10,7 @@ A RuneLite plugin that writes your character's full state to local JSON files, f
 | `quests.json` | Login, varbit change | All quest states (NOT_STARTED / IN_PROGRESS / FINISHED) + counts |
 | `diaries.json` | Login, varbit change, diary journal open | 12 areas × 4 tiers: completion flag, tasks-done count, named task list |
 | `combat_achievements.json` | Login, varbit change | All 637 named combat tasks with individual completion, grouped by tier |
-| `collection_log.json` | Collection log entry viewed | Incremental per-page accumulation, organised by tab |
+| `collection_log.json` | Collection log opened or entry viewed | Every obtained item with its count (captured when the log opens), unique total, and per-page items with counts and kill counts, organised by tab |
 | `bank.json` | Bank opened | Full bank contents with item names |
 | `seed_vault.json` | Seed vault opened | Full seed vault contents |
 | `inventory.json` | Inventory changed | Carried items |
@@ -19,7 +19,7 @@ A RuneLite plugin that writes your character's full state to local JSON files, f
 ### Notes on coverage
 
 - **Diaries**: tier completion and tasks-done counts are always available. Named per-task lists require opening the diary journal in-game (all areas except Karamja, which has individual varbits). Widget-scraped data persists across sessions.
-- **Collection log**: requires physically opening each entry in the collection log. Data accumulates incrementally as you browse and persists across sessions.
+- **Collection log**: opening the collection log captures every obtained item and its count at once (the same way the game's Search loads the whole log; turn off "Capture whole collection log" to stop this). Opening an entry also records its kill counts and exact page layout. Data persists across sessions.
 - **Quests**: only 3-state progress (not started / in progress / finished). Per-step progress is not exposed by the RuneLite API.
 
 ## Output location
