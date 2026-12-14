@@ -1172,16 +1172,25 @@ public class CharacterStateExporterPlugin extends Plugin
                 int completionVarbit = (int) area[t + 1];
                 boolean tierComplete = client.getVarbitValue(completionVarbit) == 1;
                 int tasksDone = client.getVarbitValue(DIARY_COUNT_VARBITS[areaIdx][t]);
+                List<Map<String, Object>> karamjaTasks = null;
+                if (isKaramja && t < 3)
+                {
+                    // Karamja Easy/Medium/Hard use older varbits: their tier varbit is 1 while the tier is
+                    // only started, so it can't be read as "complete". They also have one varbit per task,
+                    // so the tier is complete when every one of those is done.
+                    karamjaTasks = buildKaramjaTaskList(t);
+                    tierComplete = !karamjaTasks.isEmpty()
+                        && karamjaTasks.stream().allMatch(task -> Boolean.TRUE.equals(task.get("complete")));
+                }
 
                 Map<String, Object> tierData = new LinkedHashMap<>();
                 tierData.put("complete", tierComplete);
                 tierData.put("tasks_done", tasksDone);
 
                 // Add named tasks if available
-                if (isKaramja && t < 3)
+                if (karamjaTasks != null)
                 {
-                    // Karamja Easy/Medium/Hard have individual per-task varbits
-                    tierData.put("tasks", buildKaramjaTaskList(t));
+                    tierData.put("tasks", karamjaTasks);
                 }
                 else if (widgetAreaData != null && widgetAreaData.containsKey(tierName))
                 {
